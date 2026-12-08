@@ -6,11 +6,13 @@ from contextlib import suppress
 from datetime import datetime
 import html
 import json
+import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 from urllib.parse import quote, urlparse
@@ -24,12 +26,21 @@ IGNORED_EXTENSIONS = {
     ".woff", ".woff2", ".ttf", ".eot", ".otf",
     ".mp3", ".mp4", ".wav", ".avi", ".mov",
     ".exe", ".dll", ".so", ".dylib", ".bin", ".pyc", ".class",
-    ".gitkeep",
+    ".gitkeep", ".map", ".srt", ".vtt",
 }
 
 IGNORED_FILENAMES = {
     ".gitkeep", ".ds_store", "package-lock.json", "yarn.lock",
     "pnpm-lock.yaml", "cargo.lock", "poetry.lock", "gemfile.lock", "composer.lock",
+    "license", "license.md", "license.txt", "contributing.md", "changelog.md",
+    "code_of_conduct.md", "security.md",
+}
+
+BLOAT_DIRS = {
+    "test", "tests", "__tests__", "spec", "specs",
+    "docs", "doc", "examples", "example", "fixtures",
+    "benchmarks", "benchmark", "assets", "public", "static",
+    ".github", ".vscode", ".idea",
 }
 
 MODE_DIRS = {
@@ -57,9 +68,29 @@ MODE_PROMPTS = {
 }
 
 
-def is_code_file(file_path: str) -> bool:
+def is_code_file(file_path: str, include_all: bool = False) -> bool:
     p = Path(file_path)
-    return p.name.lower() not in IGNORED_FILENAMES and p.suffix.lower() not in IGNORED_EXTENSIONS
+    name_lower = p.name.lower()
+    suffix_lower = p.suffix.lower()
+
+    if name_lower in IGNORED_FILENAMES or suffix_lower in IGNORED_EXTENSIONS:
+        return False
+
+    if name_lower.endswith((".min.js", ".min.css", ".d.ts")):
+        return False
+
+    if not include_all:
+        if any(token in name_lower for token in (".test.", ".spec.", "_test.", "_spec.")):
+            return False
+
+        if suffix_lower == ".md" and file_path.lower() != "readme.md":
+            return False
+
+        parent_parts = {part.lower() for part in p.parts[:-1]}
+        if parent_parts & BLOAT_DIRS:
+            return False
+
+    return True
 
 
 def parse_github_url(url: str) -> tuple[str, str, str]:
@@ -83,7 +114,9 @@ def parse_github_url(url: str) -> tuple[str, str, str]:
     return owner, repo, branch
 
 
-def get_repo_files(owner: str, repo: str, branch: str) -> tuple[list[str], list[str]]:
+def get_repo_files(
+    owner: str, repo: str, branch: str, include_all: bool = False
+) -> tuple[list[str], list[str]]:
     api_host = ".".join(["api", "github", "com"])
     raw_host = ".".join(["raw", "githubusercontent", "com"])
 
@@ -98,7 +131,7 @@ def get_repo_files(owner: str, repo: str, branch: str) -> tuple[list[str], list[
     paths = [
         item["path"]
         for item in data.get("tree", [])
-        if item["type"] == "blob" and is_code_file(item["path"])
+        if item["type"] == "blob" and is_code_file(item["path"], include_all=include_all)
     ]
     urls = [raw_base + quote(p, safe="/") for p in paths]
     return paths, urls
@@ -124,7 +157,7 @@ def bundle_repository(owner: str, repo: str, branch: str, paths: list[str]) -> s
     raw_host = ".".join(["raw", "githubusercontent", "com"])
     raw_base = f"https://{raw_host}/{owner}/{repo}/{branch}/"
 
-    print(f"Downloading {len(paths)} code files...")
+    print(f"Downloading {len(paths)} core files...")
     with ThreadPoolExecutor(max_workers=8) as pool:
         sections = list(pool.map(lambda p: fetch_single_file(raw_base, p), paths))
 
@@ -140,7 +173,6 @@ def resolve_api_key(cli_key: str | None) -> str:
     if cli_key:
         return cli_key.strip()
 
-    import os
     env_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if env_key:
         return env_key
@@ -160,7 +192,7 @@ def resolve_api_key(cli_key: str | None) -> str:
     )
 
 
-def send_chat_turn(api_key: str, model: str, contents: list[dict]) -> str:
+def send_chat_turn(api_key: str, model: str, contents: list[dict], max_retries: int = 4) -> str:
     api_host = ".".join(["generativelanguage", "googleapis", "com"])
     endpoint = f"https://{api_host}/v1beta/models/{model}:generateContent"
 
@@ -181,12 +213,24 @@ def send_chat_turn(api_key: str, model: str, contents: list[dict]) -> str:
         method="POST",
     )
 
-    try:
-        with urllib.request.urlopen(req, timeout=180) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as err:
-        detail = err.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"Google AI Studio API error ({err.code}): {detail}") from err
+    data = None
+    for attempt in range(max_retries):
+        try:
+            with urllib.request.urlopen(req, timeout=180) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            break
+        except urllib.error.HTTPError as err:
+            detail = err.read().decode("utf-8", errors="replace")
+            if err.code in (429, 500, 502, 503, 504) and attempt < max_retries - 1:
+                wait = 3 * (2 ** attempt)
+                print(
+                    f"API temporarily busy (HTTP {err.code}). Retrying in {wait}s "
+                    f"(attempt {attempt + 2}/{max_retries})...",
+                    file=sys.stderr,
+                )
+                time.sleep(wait)
+                continue
+            raise RuntimeError(f"Google AI Studio API error ({err.code}): {detail}") from err
 
     candidates = data.get("candidates", [])
     if not candidates:
@@ -194,7 +238,6 @@ def send_chat_turn(api_key: str, model: str, contents: list[dict]) -> str:
 
     parts = candidates[0].get("content", {}).get("parts", [])
     return "".join(part.get("text", "") for part in parts)
-
 
 
 def call_gemini_api(api_key: str, model: str, system_prompt: str, repo_bundle: str) -> str:
@@ -291,9 +334,9 @@ def main() -> None:
         description="Compliant GitHub repository security auditor, explainer, and interactive loader via Google AI Studio API.",
         epilog=(
             "Examples:\n"
-            "  ./repo_review-v7.py --url https://github.com/EmSchw/loutechcal/tree/master --mode audit\n"
-            "  ./repo_review-v7.py --url https://github.com/EmSchw/loutechcal/tree/master --mode explain\n"
-            "  ./repo_review-v7.py --url https://github.com/EmSchw/loutechcal/tree/master --mode load"
+            "  ./repo_review.py --url https://github.com/EmSchw/loutechcal/tree/master --mode audit\n"
+            "  ./repo_review.py --url https://github.com/EmSchw/loutechcal/tree/master --mode explain\n"
+            "  ./repo_review.py --url https://github.com/EmSchw/loutechcal/tree/master --mode load"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -319,6 +362,11 @@ def main() -> None:
         default=None,
         help="Base output directory (default: .logs/<mode>_repo)",
     )
+    parser.add_argument(
+        "--include-all",
+        action="store_true",
+        help="Include test suites, docs, and non-root markdown files",
+    )
 
     if len(sys.argv) == 1:
         parser.print_help(sys.stderr)
@@ -326,7 +374,7 @@ def main() -> None:
 
     args = parser.parse_args()
     owner, repo, branch = parse_github_url(args.url)
-    paths, urls = get_repo_files(owner, repo, branch)
+    paths, urls = get_repo_files(owner, repo, branch, include_all=args.include_all)
 
     if not paths:
         print("No code files found in repository.", file=sys.stderr)
