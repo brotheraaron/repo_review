@@ -162,7 +162,7 @@ def resolve_api_key(cli_key: str | None) -> str:
 
 def send_chat_turn(api_key: str, model: str, contents: list[dict]) -> str:
     api_host = ".".join(["generativelanguage", "googleapis", "com"])
-    endpoint = f"https://{api_host}/v1beta/models/{model}:generateContent?key={quote(api_key)}"
+    endpoint = f"https://{api_host}/v1beta/models/{model}:generateContent"
 
     payload = {
         "contents": contents,
@@ -174,7 +174,10 @@ def send_chat_turn(api_key: str, model: str, contents: list[dict]) -> str:
     req = urllib.request.Request(
         endpoint,
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers={
+            "Content-Type": "application/json",
+            "x-goog-api-key": api_key,
+        },
         method="POST",
     )
 
@@ -190,7 +193,8 @@ def send_chat_turn(api_key: str, model: str, contents: list[dict]) -> str:
         raise RuntimeError(f"No response returned by API: {json.dumps(data)}")
 
     parts = candidates[0].get("content", {}).get("parts", [])
-    return "".join(part.get("text", "") for part in parts)
+    return "".join(part.get("text", "") for part in parts
+
 
 
 def call_gemini_api(api_key: str, model: str, system_prompt: str, repo_bundle: str) -> str:
