@@ -193,7 +193,7 @@ def send_chat_turn(api_key: str, model: str, contents: list[dict]) -> str:
         raise RuntimeError(f"No response returned by API: {json.dumps(data)}")
 
     parts = candidates[0].get("content", {}).get("parts", [])
-    return "".join(part.get("text", "") for part in parts
+    return "".join(part.get("text", "") for part in parts)
 
 
 
