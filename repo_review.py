@@ -102,7 +102,7 @@ def parse_github_url(url: str) -> tuple[str, str, str]:
     owner = parts[0]
     repo = parts[1].removesuffix(".git")
 
-    if len(parts) >= 4 and parts[2] in ("tree", "blob"):
+    if len(parts) >= 4 and parts[2] == "tree":
         branch = "/".join(parts[3:])
     else:
         api_host = ".".join(["api", "github", "com"])
